@@ -4,6 +4,7 @@ import threading
 import requests
 import cv2
 import numpy as np
+import serial
 
 # Silencia avisos do OpenCV e TensorFlow
 os.environ["OPENCV_LOG_LEVEL"] = "ERROR"
@@ -26,20 +27,42 @@ TILE_URL = f"{BASE_URL}/salvar-tile"
 STATUS_URL = f"{BASE_URL}/mapeamento/status"
 PARAR_URL = f"{BASE_URL}/mapeamento/parar"
 
+# --- CONFIGURAÇÃO DA MESA PNEUMÁTICA (NODEMCU COM12) ---
+PORTA_SERIAL = "COM12"
+BAUD_RATE = 115200
+esp_serial = None
+
+try:
+    esp_serial = serial.Serial(PORTA_SERIAL, BAUD_RATE, timeout=1)
+    time.sleep(2.0)  # Aguarda o boot da NodeMCU ao abrir a Serial
+    print(f"🔌 [Hardware] Conectado à mesa pneumática na {PORTA_SERIAL}!")
+except Exception as e:
+    print(f"⚠️ [Hardware] Mesa não conectada na {PORTA_SERIAL} (rodando em modo simulação): {e}")
+
+def enviar_comando_mesa(cmd: str):
+    """Envia um comando de 1 caractere para a NodeMCU e aguarda confirmação."""
+    if esp_serial and esp_serial.is_open:
+        try:
+            esp_serial.reset_input_buffer()
+            esp_serial.write(cmd.encode('utf-8'))
+            resposta = esp_serial.readline().decode('utf-8', errors='ignore').strip()
+            if resposta:
+                print(f"⚙️ [Mesa] Comando '{cmd}' -> {resposta}")
+        except Exception as e:
+            print(f"⚠️ [Mesa] Falha na comunicação serial: {e}")
+
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-IA_DIR = os.path.join(BASE_DIR, "..", "model", "ia")
-MODEL_PATH = os.path.join(IA_DIR, "keras_model.h5")
-LABELS_PATH = os.path.join(IA_DIR, "labels.txt")
+MODEL_PATH = os.path.join(BASE_DIR, "keras_model.h5")
+LABELS_PATH = os.path.join(BASE_DIR, "labels.txt")
 
 frame_atual = None
 frame_sequencia = 0
 lock_frame = threading.Lock()
-fps_real = 0  # Atualizado a partir dos frames realmente lidos pela webcam.
+fps_real = 0
 modelo_carregado = False
 model = None
 class_names = []
 
-# Carrega Modelo e Labels
 try:
     if os.path.exists(MODEL_PATH) and os.path.exists(LABELS_PATH):
         with open(LABELS_PATH, "r", encoding="utf-8") as f:
@@ -75,7 +98,6 @@ def classificar_frame(frame):
 
     label_lower = label_exata.lower()
 
-    # Define o status conforme a classe identificada
     if "erva" in label_lower or "daninha" in label_lower:
         status = "CRÍTICO"
     else:
@@ -94,7 +116,6 @@ def capturar_e_transmitir_video():
         cap.release()
         return
 
-    # Reduz atraso acumulado quando o driver suporta esse parâmetro.
     cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
 
     contagem = 0
@@ -111,7 +132,6 @@ def capturar_e_transmitir_video():
                     frame_sequencia += 1
                 contagem += 1
 
-            # FPS = frames capturados com sucesso / duração real da janela.
             decorrido = agora - inicio_janela
             if decorrido >= 1.0:
                 fps_real = int(round(contagem / decorrido))
@@ -122,7 +142,6 @@ def capturar_e_transmitir_video():
                 time.sleep(0.005)
     finally:
         cap.release()
-
 
 def enviar_frames_para_api():
     """Envia o frame mais recente em uma thread separada da captura da webcam."""
@@ -148,12 +167,9 @@ def enviar_frames_para_api():
                     timeout=0.5
                 )
         except Exception:
-            # Se o backend estiver temporariamente indisponível, captura continua.
             time.sleep(0.05)
         finally:
-            # A próxima iteração tentará enviar o frame mais recente, não uma fila antiga.
             ultima_sequencia_enviada = sequencia
-
 
 def loop_ia_tempo_real():
     """Roda a predição da IA em tempo real em segundo plano."""
@@ -173,7 +189,7 @@ def loop_ia_tempo_real():
             except Exception:
                 pass
 
-        time.sleep(0.15) # Analisa ~6x por segundo
+        time.sleep(0.15)
 
 def verificar_mapeamento_ativo():
     try:
@@ -212,19 +228,35 @@ def iniciar_servico():
         while not verificar_mapeamento_ativo():
             time.sleep(0.5)
 
-        print("\n🚀 [Mapeamento Iniciado] Gravando pontos no MySQL...")
+        print("\n🚀 [Mapeamento Iniciado] Iniciando varredura física e gravação no MySQL...")
         mapeamento_cancelado = False
 
+        # Garante que a mesa parte do ponto zero antes de iniciar
+        enviar_comando_mesa('0')
+        time.sleep(0.6)
+
         for x in range(0, 4):
+            # Avança a coluna X (exceto na primeira coluna x=0)
+            if x > 0:
+                enviar_comando_mesa('1')
+                time.sleep(0.5)
+
             for y in range(0, 3):
                 if not verificar_mapeamento_ativo():
                     mapeamento_cancelado = True
                     break
 
+                # Avança a linha Y (exceto na primeira linha y=0)
+                if y > 0:
+                    enviar_comando_mesa('2')
+                    time.sleep(0.5)
+
+                # Aguarda a câmera estabilizar no ponto antes de fotografar
+                time.sleep(0.4)
+
                 with lock_frame:
                     frame_copia = frame_atual.copy() if frame_atual is not None else None
 
-                # Guarda a foto real deste ponto para o endpoint /gerar-mosaico.
                 if frame_copia is not None:
                     try:
                         sucesso, tile_buffer = cv2.imencode(
@@ -265,10 +297,15 @@ def iniciar_servico():
                 except Exception as e:
                     print(f"⚠️ Erro ao enviar para API: {e}")
 
-                time.sleep(1.0)
-
             if mapeamento_cancelado:
                 break
+
+            # Ao terminar as 3 linhas (y=0,1,2) da coluna, recua o eixo Y para o início
+            enviar_comando_mesa('3')
+            time.sleep(0.8)
+
+        # Retorna todos os eixos para a posição inicial ao finalizar ou cancelar
+        enviar_comando_mesa('0')
 
         if not mapeamento_cancelado:
             print("\n✅ [Mapeamento Concluído] Gerando mosaico...")

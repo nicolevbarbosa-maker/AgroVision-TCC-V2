@@ -322,7 +322,7 @@ async function generateMosaic(e) {
   const progressText = document.getElementById('mosaic-progress-text');
 
   if (statusText) statusText.textContent = "Processando ortomosaico via OpenCV...";
-  
+
   // Coloca a barra em 30% enquanto busca a imagem no backend
   if (progressFill) progressFill.style.width = '30%';
   if (progressText) progressText.textContent = '30%';
@@ -341,7 +341,7 @@ async function generateMosaic(e) {
       img.onload = () => {
         ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
         if (statusText) statusText.textContent = "Ortomosaico gerado com sucesso!";
-        
+
         if (progressFill) progressFill.style.width = '100%';
         if (progressText) progressText.textContent = '100%';
 
@@ -372,70 +372,117 @@ function downloadMosaic() {
 }
 
 /* ─── 5. CONTROLADOR DE SINCRONIZAÇÃO EM TEMPO REAL ───────────── */
+let ultimoTickCronometro = Date.now();
+
 async function sincronizarDashboard() {
-  // Dentro de sincronizarDashboard() no script.js:
-try {
-  const resAnalise = await fetch(`${BASE_URL}/ultima-analise`);
-  if (resAnalise.ok) {
-    const dadosIA = await resAnalise.json();
-    if (dadosIA && dadosIA.praga_nome) {
-      const nomeEl = document.getElementById('ai-detected-name');
-      const pctEl = document.getElementById('health-pct');
-      const statusEl = document.getElementById('health-status-text');
-      const iconEl = document.getElementById('ai-detected-icon');
+  const agora = Date.now();
 
-      const confianca = Math.round((dadosIA.confianca || 0) * 100);
-      const praga = dadosIA.praga_nome;
-
-      if (nomeEl) nomeEl.textContent = praga;
-      if (pctEl) pctEl.textContent = `${confianca}%`;
-
-      // Define ícone, cor e status ao vivo conforme a classe
-      let cor = '#4ade80';        // verde padrão
-      let icone = '🌱';
-      let statusTexto = 'Reconhecimento Ativo';
-
-      const nomeLower = praga.toLowerCase();
-
-      if (nomeLower.includes('daninha') || dadosIA.status === 'CRÍTICO') {
-        cor = '#f59e0b';          // amarelo/laranja alerta
-        icone = '⚠️';
-        statusTexto = 'Praga Detectada';
-      } else if (nomeLower.includes('árvore') || nomeLower.includes('arvore') || nomeLower.includes('saudável')) {
-        cor = '#4ade80';          // verde
-        icone = '🌳';
-        statusTexto = 'Vegetação / Árvore';
-      } else if (nomeLower.includes('solo')) {
-        cor = '#94a3b8';          // cinza
-        icone = '🟤';
-        statusTexto = 'Solo Limpo';
-      }
-
-      if (pctEl) pctEl.style.color = cor;
-      if (statusEl) {
-        statusEl.textContent = statusTexto;
-        statusEl.style.color = cor;
-      }
-      if (iconEl) iconEl.textContent = icone;
-
-      // Atualiza o gráfico de rosca com a porcentagem e a cor ao vivo
-      updateHealthDonut(confianca, cor);
-
-      if (dadosIA.posicao_x !== undefined && dadosIA.posicao_y !== undefined && MISSION.running) {
-        const altEl = document.getElementById('altitude-value');
-        if (altEl) altEl.textContent = `X: ${dadosIA.posicao_x}, Y: ${dadosIA.posicao_y}`;
-      }
-    }
-    if (dadosIA && dadosIA.fps !== undefined) {
-      const fpsEl = document.getElementById('camera-fps-text');
-      if (fpsEl) fpsEl.textContent = `FPS: ${dadosIA.fps}`;
-    }
+  // 1. Atualiza o cronômetro enquanto a varredura estiver rodando
+  if (MISSION.running && agora - ultimoTickCronometro >= 1000) {
+    MISSION.elapsed += Math.floor((agora - ultimoTickCronometro) / 1000);
+    ultimoTickCronometro = agora;
+  } else if (!MISSION.running) {
+    ultimoTickCronometro = agora;
   }
-} catch (e) {
-  console.error("Erro ao buscar IA live:", e);
-}
-}
 
+  // 2. Busca a leitura ao vivo da IA e o FPS
+  try {
+    const resAnalise = await fetch(`${BASE_URL}/ultima-analise`);
+    if (resAnalise.ok) {
+      const dadosIA = await resAnalise.json();
+      if (dadosIA && dadosIA.praga_nome) {
+        const nomeEl = document.getElementById('ai-detected-name');
+        const pctEl = document.getElementById('health-pct');
+        const statusEl = document.getElementById('health-status-text');
+        const iconEl = document.getElementById('ai-detected-icon');
+
+        const confianca = Math.round((dadosIA.confianca || 0) * 100);
+        const praga = dadosIA.praga_nome;
+
+        if (nomeEl) nomeEl.textContent = praga;
+        if (pctEl) pctEl.textContent = `${confianca}%`;
+
+        let cor = '#4ade80';
+        let icone = '🌱';
+        let statusTexto = 'Reconhecimento Ativo';
+        const nomeLower = praga.toLowerCase();
+
+        if (nomeLower.includes('daninha') || dadosIA.status === 'CRÍTICO') {
+          cor = '#f59e0b';
+          icone = '⚠️';
+          statusTexto = 'Praga Detectada';
+        } else if (nomeLower.includes('árvore') || nomeLower.includes('arvore') || nomeLower.includes('saudável')) {
+          cor = '#4ade80';
+          icone = '🌳';
+          statusTexto = 'Vegetação / Árvore';
+        } else if (nomeLower.includes('solo')) {
+          cor = '#94a3b8';
+          icone = '🟤';
+          statusTexto = 'Solo Limpo';
+        }
+
+        if (pctEl) pctEl.style.color = cor;
+        if (statusEl) {
+          statusEl.textContent = statusTexto;
+          statusEl.style.color = cor;
+        }
+        if (iconEl) iconEl.textContent = icone;
+
+        updateHealthDonut(confianca, cor);
+
+        if (dadosIA.posicao_x !== undefined && dadosIA.posicao_y !== undefined && MISSION.running) {
+          const altEl = document.getElementById('altitude-value');
+          if (altEl) altEl.textContent = `X: ${dadosIA.posicao_x}, Y: ${dadosIA.posicao_y}`;
+        }
+      }
+      if (dadosIA && dadosIA.fps !== undefined) {
+        const fpsEl = document.getElementById('camera-fps-text');
+        if (fpsEl) fpsEl.textContent = `FPS: ${dadosIA.fps}`;
+      }
+    }
+  } catch (e) {
+    console.error("Erro ao buscar IA live:", e);
+  }
+
+  // 3. Sincroniza progresso dos 12 pontos (Pontos Concluídos, Área Escaneada e Distribuição)
+  if (MISSION.running) {
+    try {
+      const resHist = await fetch(`${BASE_URL}/historico`);
+      if (resHist.ok) {
+        const registros = await resHist.json();
+        const total = Math.min(12, registros.length);
+        MISSION.scannedPct = (total / 12) * 100;
+
+        if (total > 0) {
+          const daninhas = registros.filter(r =>
+            (r.praga_nome || '').toLowerCase().includes('daninha') || r.status === 'CRÍTICO'
+          ).length;
+          MISSION.healthPct = (daninhas / total) * 100;
+
+          const ultimo = registros[0];
+          const altEl = document.getElementById('altitude-value');
+          if (altEl && ultimo.posicao_x !== undefined) {
+            altEl.textContent = `X: ${ultimo.posicao_x}, Y: ${ultimo.posicao_y}`;
+          }
+        }
+      }
+
+      // Verifica se o Python já finalizou o mapeamento no backend
+      const resStatus = await fetch(`${BASE_URL}/mapeamento/status`);
+      if (resStatus.ok) {
+        const st = await resStatus.json();
+        if (st.ativo === false && MISSION.scannedPct >= 100) {
+          await completeMapping();
+          return;
+        }
+      }
+    } catch (e) {
+      console.error("Erro ao sincronizar progresso:", e);
+    }
+
+    renderMission();
+  }
+}
 // Atualiza o painel de IA a cada 300ms (frequência de vídeo ao vivo)
 setInterval(sincronizarDashboard, 300);
 
@@ -464,7 +511,6 @@ document.querySelectorAll('.modal-overlay').forEach(overlay => {
     if (e.target === overlay) overlay.classList.add('hidden');
   });
 });
-
 // Injeta o stream da câmara assim que a página carrega no navegador
 window.addEventListener('load', () => {
   const camFeed = document.getElementById('camera-feed');

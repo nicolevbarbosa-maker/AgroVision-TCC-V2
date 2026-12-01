@@ -11,10 +11,9 @@ os.environ["OPENCV_LOG_LEVEL"] = "ERROR"
 os.environ["TF_CPP_MIN_LOG_LEVEL"] = "2"
 os.environ["TF_ENABLE_ONEDNN_OPTS"] = "0"
 
-from tensorflow.keras.models import load_model
-from tensorflow.keras.layers import DepthwiseConv2D
+import tf_keras as keras
 
-class CustomDepthwiseConv2D(DepthwiseConv2D):
+class CustomDepthwiseConv2D(keras.layers.DepthwiseConv2D):
     def __init__(self, *args, **kwargs):
         kwargs.pop('groups', None)
         super().__init__(*args, **kwargs)
@@ -27,13 +26,13 @@ TILE_URL = f"{BASE_URL}/salvar-tile"
 STATUS_URL = f"{BASE_URL}/mapeamento/status"
 PARAR_URL = f"{BASE_URL}/mapeamento/parar"
 
-# --- CONFIGURAÇÃO DA MESA PNEUMÁTICA (NODEMCU COM12) ---
-PORTA_SERIAL = "COM12"
+# --- CONFIGURAÇÃO DA MESA PNEUMÁTICA ---
+PORTA_SERIAL = "COM6"
 BAUD_RATE = 115200
 esp_serial = None
 
 try:
-    esp_serial = serial.Serial(PORTA_SERIAL, BAUD_RATE, timeout=1)
+    esp_serial = serial.Serial(PORTA_SERIAL, BAUD_RATE, timeout=5)
     time.sleep(2.0)  # Aguarda o boot da NodeMCU ao abrir a Serial
     print(f"🔌 [Hardware] Conectado à mesa pneumática na {PORTA_SERIAL}!")
 except Exception as e:
@@ -68,7 +67,7 @@ try:
         with open(LABELS_PATH, "r", encoding="utf-8") as f:
             class_names = [line.strip().split(' ', 1)[-1] for line in f.readlines() if line.strip()]
         
-        model = load_model(MODEL_PATH, compile=False, custom_objects={'DepthwiseConv2D': CustomDepthwiseConv2D})
+        model = keras.models.load_model(MODEL_PATH, compile=False, custom_objects={'DepthwiseConv2D': CustomDepthwiseConv2D})
         modelo_carregado = True
         print(f"🧠 [IA] Modelo Keras (.h5) carregado! Classes encontradas: {class_names}")
     else:
@@ -109,7 +108,7 @@ def capturar_e_transmitir_video():
     """Lê a webcam e mede os frames recebidos sem bloquear no upload HTTP."""
     global frame_atual, frame_sequencia, fps_real
 
-    cap = cv2.VideoCapture(0, cv2.CAP_DSHOW)
+    cap = cv2.VideoCapture(0)
     if not cap.isOpened():
         fps_real = 0
         print("❌ Erro ao abrir a webcam.")
@@ -126,9 +125,15 @@ def capturar_e_transmitir_video():
             ret, frame = cap.read()
             agora = time.perf_counter()
 
+
             if ret and frame is not None:
+                h, w = frame.shape[:2]
+                lado = int(min(h, w) * 0.65)
+                y0, x0 = (h - lado) // 2, (w - lado) // 2
+                frame_zoom = frame[y0:y0 + lado, x0:x0 + lado]
+
                 with lock_frame:
-                    frame_atual = frame.copy()
+                    frame_atual = frame_zoom.copy()
                     frame_sequencia += 1
                 contagem += 1
 
@@ -139,7 +144,7 @@ def capturar_e_transmitir_video():
                 inicio_janela = agora
 
             if not ret or frame is None:
-                time.sleep(0.005)
+                time.sleep(0.005)   
     finally:
         cap.release()
 
@@ -206,6 +211,52 @@ def desligar_mapeamento_no_backend():
     except Exception:
         pass
 
+def registrar_ponto(x: int, y: int):
+    """Captura o frame atual no ponto (x, y), aplica zoom central e registra no MySQL."""
+    with lock_frame:
+        frame_copia = frame_atual.copy() if frame_atual is not None else None
+
+    if frame_copia is not None:
+
+        try:
+            sucesso, tile_buffer = cv2.imencode(
+                ".jpg", frame_copia, [cv2.IMWRITE_JPEG_QUALITY, 92]
+            )
+            if sucesso:
+                resposta_tile = requests.post(
+                    TILE_URL,
+                    data={"x": x, "y": y},
+                    files={
+                        "file": (
+                            f"tile_x{x}_y{y}.jpg",
+                            tile_buffer.tobytes(),
+                            "image/jpeg"
+                        )
+                    },
+                    timeout=2
+                )
+                resposta_tile.raise_for_status()
+        except Exception as e:
+            print(f"⚠️ Erro ao salvar foto do ponto X:{x} Y:{y}: {e}")
+
+    praga_exata, status, confianca = classificar_frame(frame_copia)
+
+    payload = {
+        "setor": f"Ponto X:{x} Y:{y}",
+        "posicao_x": x,
+        "posicao_y": y,
+        "praga_nome": praga_exata,
+        "confianca": confianca,
+        "status": status,
+        "fase": "VARREDURA"
+    }
+
+    try:
+        requests.post(API_URL, json=payload, timeout=2)
+        print(f"📍 [Ponto X:{x} Y:{y}] Registrado: {praga_exata} ({int(confianca*100)}%)")
+    except Exception as e:
+        print(f"⚠️ Erro ao enviar para API: {e}")
+
 def iniciar_servico():
     t_video = threading.Thread(
         target=capturar_e_transmitir_video, daemon=True, name="captura-webcam"
@@ -228,84 +279,57 @@ def iniciar_servico():
         while not verificar_mapeamento_ativo():
             time.sleep(0.5)
 
-        print("\n🚀 [Mapeamento Iniciado] Iniciando varredura física e gravação no MySQL...")
+        print("\n🚀 [Mapeamento Iniciado] Iniciando varredura física em zigue-zague (4x3)...")
         mapeamento_cancelado = False
 
-        # Garante que a mesa parte do ponto zero antes de iniciar
-        enviar_comando_mesa('0')
-        time.sleep(0.6)
+        # --- ROTA 1: Coluna Y = 0 (Ida: X = 0 -> 1 -> 2 -> 3 em 6 segundos) ---
+        enviar_comando_mesa('1')
+        time.sleep(0.4)
+        for x in range(4):
+            if not verificar_mapeamento_ativo():
+                mapeamento_cancelado = True
+                break
+            registrar_ponto(x, 0)
+            if x < 3:
+                time.sleep(1.55)    
 
-        for x in range(0, 4):
-            # Avança a coluna X (exceto na primeira coluna x=0)
-            if x > 0:
-                enviar_comando_mesa('1')
-                time.sleep(0.5)
+        # --- DESLOCAMENTO LATERAL 1: Vai para o meio (Coluna Y = 1) ---
+        if not mapeamento_cancelado:
+            enviar_comando_mesa('3')
+            time.sleep(0.3)
 
-            for y in range(0, 3):
+        # --- ROTA 2: Coluna Y = 1 (Volta: X = 3 -> 2 -> 1 -> 0 em 6 segundos) ---
+        if not mapeamento_cancelado:
+            enviar_comando_mesa('2')
+            time.sleep(0.4)
+            for x in [3, 2, 1, 0]:
                 if not verificar_mapeamento_ativo():
                     mapeamento_cancelado = True
                     break
+                registrar_ponto(x, 1)
+                if x > 0:
+                    time.sleep(1.55)
 
-                # Avança a linha Y (exceto na primeira linha y=0)
-                if y > 0:
-                    enviar_comando_mesa('2')
-                    time.sleep(0.5)
+        # --- DESLOCAMENTO LATERAL 2: Vai para o extremo (Coluna Y = 2) ---
+        if not mapeamento_cancelado:
+            enviar_comando_mesa('4')
+            time.sleep(0.3)
 
-                # Aguarda a câmera estabilizar no ponto antes de fotografar
-                time.sleep(0.4)
+        # --- ROTA 3: Coluna Y = 2 (Ida: X = 0 -> 1 -> 2 -> 3 em 6 segundos) ---
+        if not mapeamento_cancelado:
+            enviar_comando_mesa('1')
+            time.sleep(0.4)
+            for x in range(4):
+                if not verificar_mapeamento_ativo():
+                    mapeamento_cancelado = True
+                    break
+                registrar_ponto(x, 2)
+                if x < 3:
+                    time.sleep(1.55)
 
-                with lock_frame:
-                    frame_copia = frame_atual.copy() if frame_atual is not None else None
-
-                if frame_copia is not None:
-                    try:
-                        sucesso, tile_buffer = cv2.imencode(
-                            ".jpg", frame_copia, [cv2.IMWRITE_JPEG_QUALITY, 92]
-                        )
-                        if sucesso:
-                            resposta_tile = requests.post(
-                                TILE_URL,
-                                data={"x": x, "y": y},
-                                files={
-                                    "file": (
-                                        f"tile_x{x}_y{y}.jpg",
-                                        tile_buffer.tobytes(),
-                                        "image/jpeg"
-                                    )
-                                },
-                                timeout=2
-                            )
-                            resposta_tile.raise_for_status()
-                    except Exception as e:
-                        print(f"⚠️ Erro ao salvar foto do ponto X:{x} Y:{y}: {e}")
-
-                praga_exata, status, confianca = classificar_frame(frame_copia)
-
-                payload = {
-                    "setor": f"Ponto X:{x} Y:{y}",
-                    "posicao_x": x,
-                    "posicao_y": y,
-                    "praga_nome": praga_exata,
-                    "confianca": confianca,
-                    "status": status,
-                    "fase": "VARREDURA"
-                }
-
-                try:
-                    requests.post(API_URL, json=payload, timeout=2)
-                    print(f"📍 [Ponto X:{x} Y:{y}] Registrado: {praga_exata} ({int(confianca*100)}%)")
-                except Exception as e:
-                    print(f"⚠️ Erro ao enviar para API: {e}")
-
-            if mapeamento_cancelado:
-                break
-
-            # Ao terminar as 3 linhas (y=0,1,2) da coluna, recua o eixo Y para o início
-            enviar_comando_mesa('3')
-            time.sleep(0.8)
-
-        # Retorna todos os eixos para a posição inicial ao finalizar ou cancelar
+        # --- RETORNO AO PONTO DE PARTIDA (Volta X em 6s e lateral inteira em 4s) ---
         enviar_comando_mesa('0')
+        time.sleep(6.2)
 
         if not mapeamento_cancelado:
             print("\n✅ [Mapeamento Concluído] Gerando mosaico...")
